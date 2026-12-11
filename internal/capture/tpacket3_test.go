@@ -3,6 +3,7 @@ package capture
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -262,5 +263,65 @@ func TestCaptureLoopback(t *testing.T) {
 		case <-deadline:
 			t.Fatalf("no loopback UDP packet captured")
 		}
+	}
+}
+
+func TestIfIndexByName(t *testing.T) {
+	// Any socket will do for the lookup, so this needs no privileges.
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+
+	lo, err := net.InterfaceByName("lo")
+	if err != nil {
+		t.Skipf("no loopback interface: %v", err)
+	}
+	if idx, err := ifIndexByName(fd, "lo"); err != nil || idx != lo.Index {
+		t.Fatalf("ifIndexByName(lo) = %d, %v; want %d", idx, err, lo.Index)
+	}
+	// A missing interface must be told apart from every other failure: it is waited for.
+	if _, err := ifIndexByName(fd, "cprobe-none0"); !errors.Is(err, unix.ENODEV) {
+		t.Fatalf("missing interface: got %v, want ENODEV", err)
+	}
+	if _, err := ifIndexByName(fd, "name-too-long-for-an-interface"); err == nil || errors.Is(err, unix.ENODEV) {
+		t.Fatalf("over-long name: got %v, want an error other than ENODEV", err)
+	}
+}
+
+// TestCaptureWaitsForMissingInterface checks that a capturer can be created and run before its
+// interface exists. Like TestCaptureLoopback it needs CAP_NET_RAW.
+func TestCaptureWaitsForMissingInterface(t *testing.T) {
+	if testing.Short() {
+		t.Skip("capture integration test skipped in -short mode")
+	}
+	probe, err := NewRingCapturer("lo", defaultBlockSize, defaultBlockCount, 1, false)
+	if err != nil {
+		t.Skipf("AF_PACKET unavailable (needs CAP_NET_RAW): %v", err)
+	}
+	_ = probe.Close()
+
+	c, err := NewRingCapturer("cprobe-none0", defaultBlockSize, defaultBlockCount, 1, false)
+	if err != nil {
+		t.Fatalf("missing interface must not fail startup: %v", err)
+	}
+	defer c.Close()
+	if !c.Stats.Detached.Load() || c.Stats.IfIndex.Load() != 0 {
+		t.Fatalf("expected a detached capturer, got detached=%v ifindex=%d", c.Stats.Detached.Load(), c.Stats.IfIndex.Load())
+	}
+
+	// Long enough for the periodic bind check to run and find nothing to attach to.
+	ctx, cancel := context.WithTimeout(context.Background(), bindCheckInterval+300*time.Millisecond)
+	defer cancel()
+	if err := c.Run(ctx, func(ParsedPacket) { t.Error("packet from an interface that does not exist") }); err != nil {
+		t.Fatalf("Run on a missing interface: %v", err)
+	}
+	if !c.Stats.Detached.Load() {
+		t.Fatalf("capturer attached to an interface that does not exist")
+	}
+
+	if _, err := NewRingCapturer("name-too-long-for-an-interface", defaultBlockSize, defaultBlockCount, 1, false); err == nil {
+		t.Fatalf("an impossible interface name must still fail at startup")
 	}
 }

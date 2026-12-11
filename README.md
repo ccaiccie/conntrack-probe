@@ -10,8 +10,8 @@ Designed for hosts running bridges, VMs, LXC/Docker containers, VLANs, and PPPoE
 - **IPv4 + IPv6 + L4 inspection**: Walks IPv6 extension headers, captures TCP control flags, IP ToS/DSCP, and `ingress_ifindex` / `egress_ifindex`.
 - **Conntrack NAT enrichment**: Correlates both pre-NAT and post-NAT wire tuples against the kernel conntrack table so flows captured on either side of SNAT/DNAT carry `postNATSourceIP*`, `postNATDestinationIP*`, `postNAPTSourceTransportPort`, and `postNAPTDestinationTransportPort`.
 - **Live conntrack index over netlink**: Subscribes to conntrack NEW/DESTROY events (`CAP_NET_ADMIN`), so the cost follows the connection rate rather than the table size, and a connection's NAT tuple stays available until its last flow record is exported. Falls back to reading `/proc/net/nf_conntrack` on flushes that have records to enrich when netlink is not permitted.
-- **Unsampled by default**: Exact packet and byte delta accounting (`-sample 1`), with optional `-sample N` support (packet and byte counts are both scaled by `N`). Byte counts are IP-layer octets (IP header + payload), so a flow counts the same on Ethernet and on PPP/TUN interfaces.
-- **Survives interface churn**: Capture resumes by itself after a link flap, and re-attaches by name when an interface is deleted and recreated (PPPoE reconnects, container veths).
+- **Unsampled by default**: Every captured packet is counted (`-sample 1`), with optional `-sample N` support (packet and byte counts are both scaled by `N`). Byte counts are IP-layer octets (IP header + payload), so a flow counts the same on Ethernet and on PPP/TUN interfaces. Packets are counted as the kernel hands them to the capture: with GRO/TSO enabled, segments the kernel has coalesced count as one packet, and the headers of the individual segments are not in the byte count.
+- **Survives interface churn**: Capture resumes by itself after a link flap, and re-attaches by name when an interface is deleted and recreated (PPPoE reconnects, container veths). An interface in `-ifaces` that does not exist at startup (`ppp0` before `pppd` has connected) does not hold up the others: the probe warns, repeats the warning every minute, and starts capturing on it when it appears.
 
 ## Build & Run
 
@@ -62,6 +62,8 @@ sudo systemctl enable --now conntrack-probe
 ```
 
 The unit runs as an unprivileged dynamic user with `CAP_NET_RAW` (packet capture) and `CAP_NET_ADMIN` (conntrack netlink). To run with `-conntrack-source proc` instead, swap `CAP_NET_ADMIN` for `CAP_DAC_READ_SEARCH` in the unit; `/proc/net/nf_conntrack` also needs a kernel built with `CONFIG_NF_CONNTRACK_PROCFS`. With `net.netfilter.nf_conntrack_events=0` no events are emitted and the probe dumps the table over netlink on every flush instead.
+
+Every minute the probe logs a `[STATS]` line. IPFIX runs over UDP, so a collector that is not listening causes no send error: it shows up as a rising `export_refused` counter in that line and a `[WARN]` at most once a minute. `ifaces_detached` counts the interfaces of `-ifaces` that do not currently exist.
 
 ## License
 

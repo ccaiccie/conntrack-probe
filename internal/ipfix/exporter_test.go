@@ -155,8 +155,19 @@ func TestExporterSurvivesCollectorRestart(t *testing.T) {
 	// Collector goes away. Each datagram bounces with ICMP port-unreachable, which the socket
 	// reports on the following write; that must not abandon the rest of the export.
 	pc.Close()
+	if exp.Refused() != 0 {
+		t.Fatalf("Refused()=%d before the collector went away", exp.Refused())
+	}
 	if sent, err := exp.Send(recs); err != nil || sent != len(recs) {
 		t.Fatalf("Send with collector down: sent=%d of %d, err=%v", sent, len(recs), err)
+	}
+	// The outage is not a send error, so it has to be visible some other way.
+	for attempt := 0; attempt < 3 && exp.Refused() == 0; attempt++ {
+		time.Sleep(20 * time.Millisecond)
+		_, _ = exp.Send(recs)
+	}
+	if exp.Refused() == 0 {
+		t.Fatalf("collector down but Refused() stayed 0")
 	}
 
 	// Collector comes back without its template cache. It must get templates again right

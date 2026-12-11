@@ -207,6 +207,17 @@ func TestWalkMessagesDumpTermination(t *testing.T) {
 		t.Fatalf("interrupted dump: done=%v intr=%v err=%v", fin, intr, err)
 	}
 
+	// The kernel raises the flag on the first message after the table changed, not on the
+	// closing one: an entry carrying it must mark the dump too, with or without NLMSG_DONE.
+	flagged := snat(ipctnlMsgCtNew, 1, 61000)
+	binary.NativeEndian.PutUint16(flagged[6:8], binary.NativeEndian.Uint16(flagged[6:8])|unix.NLM_F_DUMP_INTR)
+	if fin, intr, err := walkMessages(flagged, fn); fin || !intr || err != nil {
+		t.Fatalf("flagged entry mid-dump: done=%v intr=%v err=%v", fin, intr, err)
+	}
+	if fin, intr, err := walkMessages(append(flagged, done...), fn); !fin || !intr || err != nil {
+		t.Fatalf("flagged entry before a clean NLMSG_DONE: done=%v intr=%v err=%v", fin, intr, err)
+	}
+
 	nack := make([]byte, unix.SizeofNlMsghdr+4+unix.SizeofNlMsghdr)
 	binary.NativeEndian.PutUint32(nack[0:4], uint32(len(nack)))
 	binary.NativeEndian.PutUint16(nack[4:6], unix.NLMSG_ERROR)

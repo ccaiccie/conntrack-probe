@@ -343,6 +343,7 @@ func dumpNATOnce(fd int) (map[Tuple]tracked, bool, error) {
 	}
 
 	out := make(map[Tuple]tracked)
+	interrupted := false
 	for {
 		n, _, err := unix.Recvfrom(fd, buf, 0)
 		if err == unix.EINTR {
@@ -364,15 +365,19 @@ func dumpNATOnce(fd int) (map[Tuple]tracked, bool, error) {
 		if err != nil {
 			return nil, false, err
 		}
+		// The flag is raised on the first message after the table changed, which is rarely the
+		// closing one, so it has to be collected across the whole reply.
+		interrupted = interrupted || intr
 		if done {
-			return out, intr, nil
+			return out, interrupted, nil
 		}
 	}
 }
 
 // walkMessages calls fn for every conntrack entry in a netlink datagram. done reports that the
 // end of a dump (or the acknowledgement of a request) was reached; intr reports that the kernel
-// flagged the dump as interrupted by concurrent table changes; err is a kernel-reported error.
+// flagged a message of this datagram as part of a dump interrupted by concurrent table changes;
+// err is a kernel-reported error.
 func walkMessages(b []byte, fn func(msgType uint8, c *conn, id uint32)) (done, intr bool, err error) {
 	for len(b) >= unix.SizeofNlMsghdr {
 		msgLen := int(binary.NativeEndian.Uint32(b[0:4]))
@@ -382,17 +387,20 @@ func walkMessages(b []byte, fn func(msgType uint8, c *conn, id uint32)) (done, i
 			break
 		}
 		body := b[unix.SizeofNlMsghdr:msgLen]
+		if msgFlags&unix.NLM_F_DUMP_INTR != 0 {
+			intr = true
+		}
 
 		switch {
 		case msgType == unix.NLMSG_DONE:
-			return true, msgFlags&unix.NLM_F_DUMP_INTR != 0, nil
+			return true, intr, nil
 		case msgType == unix.NLMSG_ERROR:
 			if len(body) >= 4 {
 				if errno := int32(binary.NativeEndian.Uint32(body[0:4])); errno != 0 {
-					return true, false, unix.Errno(-errno)
+					return true, intr, unix.Errno(-errno)
 				}
 			}
-			return true, false, nil
+			return true, intr, nil
 		case msgType>>8 == unix.NFNL_SUBSYS_CTNETLINK && len(body) >= nfgenmsgLen:
 			var c conn
 			var id uint32
@@ -407,7 +415,7 @@ func walkMessages(b []byte, fn func(msgType uint8, c *conn, id uint32)) (done, i
 		}
 		b = b[next:]
 	}
-	return false, false, nil
+	return false, intr, nil
 }
 
 // walkAttrs calls fn with the type and payload of each netlink attribute in b.

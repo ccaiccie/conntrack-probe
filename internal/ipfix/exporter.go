@@ -37,6 +37,8 @@ type Exporter struct {
 	sequenceNumber uint32
 	lastTemplate   time.Time
 	refused        bool
+
+	refusedTotal atomic.Uint64
 }
 
 // NewExporter dials a UDP socket to targetAddr for streaming IPFIX packets.
@@ -69,9 +71,17 @@ func (e *Exporter) Close() error {
 	return nil
 }
 
+// Refused returns how many times the collector answered a datagram with ICMP port-unreachable.
+// UDP has no other delivery signal: while this number is rising nobody is listening on the
+// target and exported records are being lost, even though Send reports them as sent.
+func (e *Exporter) Refused() uint64 {
+	return e.refusedTotal.Load()
+}
+
 // Send emits templates (every minute) and batches of IPv4 / IPv6 IPFIX Data Sets.
 // A failed datagram does not stop the rest from going out: Send returns how many records
-// were handed to the socket along with the first error it met.
+// were handed to the socket along with the first error it met. A collector that is not
+// listening is not an error here (the socket accepts the datagrams); see Refused.
 func (e *Exporter) Send(records []flow.ExportRecord) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -132,6 +142,7 @@ func (e *Exporter) write(pkt []byte) error {
 	_, err := e.conn.Write(pkt)
 	if errors.Is(err, syscall.ECONNREFUSED) {
 		e.refused = true
+		e.refusedTotal.Add(1)
 		_, err = e.conn.Write(pkt)
 	}
 	return err

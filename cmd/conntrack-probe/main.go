@@ -19,6 +19,9 @@ import (
 	"conntrack-probe/internal/ipfix"
 )
 
+// refusedWarnInterval spaces out the warnings about a collector that is not listening.
+const refusedWarnInterval = time.Minute
+
 func main() {
 	os.Exit(run())
 }
@@ -84,6 +87,11 @@ func run() int {
 			log.Fatalf("Failed to start capture on %s: %v", name, err)
 		}
 		capturers = append(capturers, c)
+		if c.Stats.Detached.Load() {
+			// Other interfaces must not wait for this one (ppp0 before pppd has connected).
+			log.Printf("[WARN] Interface %s does not exist yet; capture on it starts when it appears (check -ifaces if it never does)", name)
+			continue
+		}
 		log.Printf("Capturing AF_PACKET TPACKET_V3 on %s (ifindex=%d, sample=1/%d, promisc=%t)", name, c.Stats.IfIndex.Load(), *sampleFlag, *promiscFlag)
 	}
 	defer func() {
@@ -151,6 +159,8 @@ func run() int {
 
 	var exportedTotal atomic.Uint64
 	var natWarnOnce sync.Once
+	var refusedReported uint64
+	var refusedWarnedAt time.Time
 
 	loadNAT := func() *conntrack.NATIndex {
 		if *noConntrackFlag || *procFlag == "" {
@@ -181,6 +191,13 @@ func run() int {
 		if err != nil {
 			log.Printf("[WARN] IPFIX export to %s failed (%d of %d flows sent): %v", *targetFlag, sent, len(recs), err)
 		}
+		// A collector that is not listening raises no send error, only ICMP port-unreachable
+		// on a later write. Say so, but not on every flush of a long outage.
+		if refused := exp.Refused(); refused > refusedReported && time.Since(refusedWarnedAt) >= refusedWarnInterval {
+			log.Printf("[WARN] IPFIX collector %s is not listening (datagrams refused since the last report: %d); exported flows are being lost", *targetFlag, refused-refusedReported)
+			refusedReported = refused
+			refusedWarnedAt = time.Now()
+		}
 	}
 
 	// Send initial IPFIX templates immediately on startup.
@@ -204,7 +221,11 @@ loop:
 		case <-statsTicker.C:
 			active, evicted, evictDropped := table.Stats()
 			var rxPkts, rxBytes, rxIPBytes, nonIP, drops uint64
+			var detached []string
 			for _, c := range capturers {
+				if c.Stats.Detached.Load() {
+					detached = append(detached, c.Stats.Iface)
+				}
 				c.RefreshKernelDrops()
 				rxPkts += c.Stats.Packets.Load()
 				rxBytes += c.Stats.Bytes.Load()
@@ -218,8 +239,11 @@ loop:
 				natKeys = tracker.Len()
 				ctOverflows, ctResyncs = tracker.Stats()
 			}
-			log.Printf("[STATS] rx_pkts=%d rx_bytes=%d rx_ip_bytes=%d non_ip=%d drops=%d active_flows=%d evicted=%d evict_dropped=%d flows_exported=%d nat_keys=%d ct_overflows=%d ct_resyncs=%d",
-				rxPkts, rxBytes, rxIPBytes, nonIP, drops, active, evicted, evictDropped, exportedTotal.Load(), natKeys, ctOverflows, ctResyncs)
+			log.Printf("[STATS] rx_pkts=%d rx_bytes=%d rx_ip_bytes=%d non_ip=%d drops=%d active_flows=%d evicted=%d evict_dropped=%d flows_exported=%d export_refused=%d nat_keys=%d ct_overflows=%d ct_resyncs=%d ifaces_detached=%d",
+				rxPkts, rxBytes, rxIPBytes, nonIP, drops, active, evicted, evictDropped, exportedTotal.Load(), exp.Refused(), natKeys, ctOverflows, ctResyncs, len(detached))
+			if len(detached) > 0 {
+				log.Printf("[WARN] Not capturing on %s: no such interface; waiting for it to appear", strings.Join(detached, ","))
+			}
 		}
 	}
 

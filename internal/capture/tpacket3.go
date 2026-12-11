@@ -3,9 +3,9 @@ package capture
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log"
-	"net"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -52,6 +52,9 @@ type RingStats struct {
 	IPBytes atomic.Uint64
 	NonIP   atomic.Uint64
 	Drops   atomic.Uint64
+	// Detached is set while no interface of that name exists: before it first appears, or after
+	// it was deleted. IfIndex is 0 until the first attach.
+	Detached atomic.Bool
 }
 
 // RingCapturer reads packets from a single network interface using Linux TPACKET_V3 mmap ring buffer.
@@ -67,18 +70,15 @@ type RingCapturer struct {
 
 	// Owned by the Run goroutine once it has started.
 	ifIndex       int
-	detached      bool
 	lastBindCheck time.Time
 }
 
 // NewRingCapturer opens an AF_PACKET TPACKET_V3 socket bound to ifaceName.
 // With promisc set the interface is put in promiscuous mode for the lifetime of the socket,
 // which a bridge device needs before it hands frames forwarded between its ports to the capture.
+// An interface that does not exist yet (pppd not connected, container not started) is not an
+// error: the capturer is returned with Stats.Detached set and Run attaches it once it appears.
 func NewRingCapturer(ifaceName string, blockSize, blockCount int, sampleN uint64, promisc bool) (*RingCapturer, error) {
-	iface, err := net.InterfaceByName(ifaceName)
-	if err != nil {
-		return nil, fmt.Errorf("lookup interface %q: %w", ifaceName, err)
-	}
 	if blockSize <= 0 {
 		blockSize = defaultBlockSize
 	}
@@ -145,12 +145,35 @@ func NewRingCapturer(ifaceName string, blockSize, blockCount int, sampleN uint64
 			Iface: ifaceName,
 		},
 	}
-	if err := c.attach(iface.Index); err != nil {
+	ifIndex, err := ifIndexByName(fd, ifaceName)
+	switch {
+	case errors.Is(err, unix.ENODEV):
+		c.Stats.Detached.Store(true)
+		return c, nil
+	case err != nil:
 		_ = unix.Munmap(ring)
 		cleanup()
-		return nil, fmt.Errorf("bind AF_PACKET to %s (ifindex=%d): %w", ifaceName, iface.Index, err)
+		return nil, fmt.Errorf("lookup interface %q: %w", ifaceName, err)
+	}
+	if err := c.attach(ifIndex); err != nil {
+		_ = unix.Munmap(ring)
+		cleanup()
+		return nil, fmt.Errorf("bind AF_PACKET to %s (ifindex=%d): %w", ifaceName, ifIndex, err)
 	}
 	return c, nil
+}
+
+// ifIndexByName resolves an interface name in the network namespace of fd, which can be any
+// socket. It returns unix.ENODEV when no interface has that name.
+func ifIndexByName(fd int, name string) (int, error) {
+	ifr, err := unix.NewIfreq(name)
+	if err != nil {
+		return 0, err
+	}
+	if err := unix.IoctlIfreq(fd, unix.SIOCGIFINDEX, ifr); err != nil {
+		return 0, err
+	}
+	return int(ifr.Uint32()), nil
 }
 
 // attach binds the socket to ifIndex and, when requested, enables promiscuous mode on it.
@@ -350,31 +373,32 @@ func (c *RingCapturer) wait(pollFds []unix.PollFd) error {
 	return nil
 }
 
-// ensureBound re-attaches the socket when its interface was unregistered and has since been
-// recreated under the same name (pppd reconnects, container veths). A plain down/up needs nothing:
-// the kernel re-registers the packet hook itself.
+// ensureBound attaches the socket when its interface did not exist at startup, or was unregistered
+// and has since been recreated under the same name (pppd reconnects, container veths). A plain
+// down/up needs nothing: the kernel re-registers the packet hook itself.
 func (c *RingCapturer) ensureBound() {
 	c.lastBindCheck = time.Now()
 
-	if sa, err := unix.Getsockname(c.fd); err == nil {
+	// A socket that was never bound reports ifindex 0, and so does c.ifIndex until the first
+	// attach; that is not a match.
+	if sa, err := unix.Getsockname(c.fd); err == nil && c.ifIndex > 0 {
 		if ll, ok := sa.(*unix.SockaddrLinklayer); ok && ll.Ifindex == c.ifIndex {
 			return
 		}
 	}
 
-	iface, err := net.InterfaceByName(c.name)
+	ifIndex, err := ifIndexByName(c.fd, c.name)
 	if err == nil {
-		err = c.attach(iface.Index)
+		err = c.attach(ifIndex)
 	}
 	if err != nil {
-		if !c.detached {
-			c.detached = true
+		if !c.Stats.Detached.Swap(true) {
 			log.Printf("[WARN] %s is gone (%v); waiting for it to reappear", c.name, err)
 		}
 		return
 	}
-	c.detached = false
-	log.Printf("Re-attached capture to %s (ifindex=%d)", c.name, iface.Index)
+	c.Stats.Detached.Store(false)
+	log.Printf("Attached capture to %s (ifindex=%d)", c.name, ifIndex)
 }
 
 // RefreshKernelDrops reads and accumulates kernel socket drop counters.
